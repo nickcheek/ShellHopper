@@ -81,6 +81,8 @@ pub struct ShellHopperApp {
     #[cfg(target_os = "macos")]
     show_update_confirmation: bool,
     #[cfg(target_os = "macos")]
+    show_up_to_date: bool,
+    #[cfg(target_os = "macos")]
     show_release_notes: bool,
     quit_confirmed: bool,
     #[cfg(target_os = "macos")]
@@ -484,6 +486,8 @@ impl ShellHopperApp {
             show_quit_confirmation: false,
             #[cfg(target_os = "macos")]
             show_update_confirmation: false,
+            #[cfg(target_os = "macos")]
+            show_up_to_date: false,
             #[cfg(target_os = "macos")]
             show_release_notes,
             quit_confirmed: false,
@@ -934,7 +938,7 @@ impl ShellHopperApp {
     /// True while something other than a terminal expects the keyboard.
     fn dialog_open(&self) -> bool {
         #[cfg(target_os = "macos")]
-        if self.show_update_confirmation || self.show_release_notes {
+        if self.show_update_confirmation || self.show_release_notes || self.show_up_to_date {
             return true;
         }
         self.editor.is_some()
@@ -1042,9 +1046,7 @@ impl ShellHopperApp {
         {
             if let Some(notice) = self.updater.poll() {
                 match notice {
-                    UpdateNotice::Current => {
-                        self.message = Some("ShellHopper is up to date.".into());
-                    }
+                    UpdateNotice::Current => self.show_up_to_date = true,
                     UpdateNotice::Ready => self.show_update_confirmation = true,
                     UpdateNotice::Failed(error) => self.message = Some(error),
                 }
@@ -4296,6 +4298,27 @@ impl eframe::App for ShellHopperApp {
             } else {
                 self.show_update_confirmation = false;
             }
+        }
+
+        #[cfg(target_os = "macos")]
+        if self.show_up_to_date {
+            egui::Window::new("No Update Available")
+                .collapsible(false)
+                .resizable(false)
+                .auto_sized()
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(root, |ui| {
+                    ui.set_width(260.0);
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(8.0);
+                        ui.label("ShellHopper is up to date.");
+                        ui.add_space(8.0);
+                        if ui.add(theme::primary_button("OK", 72.0)).clicked() {
+                            self.show_up_to_date = false;
+                        }
+                        ui.add_space(8.0);
+                    });
+                });
         }
 
         if let Some(message) = self.message.clone() {
