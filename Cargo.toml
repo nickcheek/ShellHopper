@@ -1,6 +1,6 @@
 [package]
 name = "shellhopper"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2024"
 description = "A native macOS terminal for organized SSH workflows"
 license = "MIT"

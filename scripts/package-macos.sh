@@ -32,6 +32,12 @@ lipo -create \
     "target/aarch64-apple-darwin/release/shellhopper" \
     "target/x86_64-apple-darwin/release/shellhopper" \
     -output "$app/Contents/MacOS/shellhopper"
+lipo -create \
+    "target/aarch64-apple-darwin/release/ShellHopperSFTP" \
+    "target/x86_64-apple-darwin/release/ShellHopperSFTP" \
+    -output "$app/Contents/MacOS/ShellHopperSFTP"
+codesign --force --options runtime --timestamp \
+    --sign "$DEVELOPER_ID_APPLICATION" "$app/Contents/MacOS/ShellHopperSFTP"
 install -m 644 assets/ShellHopper.icns "$app/Contents/Resources/ShellHopper.icns"
 
 plist="$app/Contents/Info.plist"

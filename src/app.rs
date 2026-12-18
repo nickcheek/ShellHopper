@@ -1272,6 +1272,8 @@ impl ShellHopperApp {
             return;
         }
 
+        #[cfg(target_os = "macos")]
+        let mut sftp = None;
         let mut connect = None;
         let mut connect_selected = false;
         let mut edit = None;
@@ -1356,6 +1358,11 @@ impl ShellHopperApp {
                                 ui.set_min_width(190.0);
                                 if ui.button("Open in new tab").clicked() {
                                     action = Some(HostRowAction::Connect);
+                                    ui.close();
+                                }
+                                #[cfg(target_os = "macos")]
+                                if ui.button("Open with SFTP").clicked() {
+                                    sftp = Some(host.clone());
                                     ui.close();
                                 }
                                 if ui
@@ -1508,6 +1515,23 @@ impl ShellHopperApp {
                 self.start_alias_check(host);
             } else {
                 self.stop_using_alias(&host);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(host) = sftp {
+            let result = std::env::current_exe().and_then(|exe| {
+                std::process::Command::new(exe.with_file_name("ShellHopperSFTP"))
+                    .arg(&host.name)
+                    .args(host.ssh_args(false))
+                    .spawn()
+            });
+            match result {
+                Ok(mut child) => {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                }
+                Err(error) => self.message = Some(format!("Could not open SFTP. {error}")),
             }
         }
         if let Some(host) = connect {

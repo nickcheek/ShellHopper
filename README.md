@@ -44,6 +44,14 @@ Your SSH hosts live in a searchable sidebar with collapsible, reorderable groups
 
 Double-click a host to open a managed SSH tab, connect the current pane from its context menu, or launch a saved host directly from the macOS menu bar.
 
+### Copy files with SFTP
+
+Right-click a host and choose **Open with SFTP**. Double-click a folder or paste a path into the address bar and press Return. Use Back, Up, or Home to get around. The eye button shows hidden files.
+
+Drag files or folders to Finder to download them. Drop them into the window to upload to the current directory. You can also use the upload and download buttons. Both directions leave the originals in place. Choose **Merge** to combine matching folders and their subfolders. For each matching file, choose **Skip** or **Replace**. Files found only at the destination stay in place. If Finder assigns a new name on drop, use Download and select the parent folder to merge. Remote replacement requires the OpenSSH POSIX rename extension. Interrupted transfers may leave partial copies. Symbolic links and special files cannot be copied.
+
+Right-click in the file list to create a folder in the current directory. Right-click a file or folder to rename or delete it. Confirming **Delete** permanently removes the remote item, including any hidden files and subfolders. There’s no Trash or undo.
+
 ### Multi-server work without mixed output
 
 Select several hosts in the sidebar and send them one command or a multiline script. ShellHopper opens or reuses one managed tab per host, waits for each SSH connection to be ready, and keeps the output separated by server.
@@ -131,7 +139,7 @@ An existing TermiSlop configuration is copied into the new location on first lau
 
 ## Build from source
 
-Building requires macOS and a current stable Rust toolchain.
+Building requires macOS, Xcode Command Line Tools with Swift, and a current stable Rust toolchain. Keep the generated `ShellHopperSFTP` helper beside the `shellhopper` executable.
 
 ```sh
 git clone https://github.com/nickcheek/ShellHopper.git
