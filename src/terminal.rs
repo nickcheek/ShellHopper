@@ -97,18 +97,31 @@ impl TerminalSession {
     }
 
     pub fn ssh(id: u64, host: &SshHost, ctx: &Context) -> Result<Self, String> {
+        Self::ssh_in(id, host, ctx, None)
+    }
+
+    pub fn ssh_in(id: u64, host: &SshHost, ctx: &Context, directory: Option<&str>) -> Result<Self, String> {
         let nonce = session_nonce();
         let ready_socket = PathBuf::from(format!(
             "/tmp/shellhopper-{}-{id}-{}.sock",
             std::process::id(),
             &nonce[..16]
         ));
+        let mut command = ssh_command(host, &ready_socket);
+        if let Some(path) = directory {
+            if !path.starts_with('/') || path.chars().any(char::is_control) {
+                return Err("Invalid terminal directory.".into());
+            }
+            // Pass one quoted argument to the remote login shell, never type a path into a PTY.
+            let quoted = path.replace('\'', "'\\''");
+            command.arg(format!("cd '{quoted}' && exec \"$SHELL\" -l"));
+        }
         Self::spawn(
             id,
             host.name.clone(),
             Some(host.clone()),
             SessionState::Connecting,
-            ssh_command(host, &ready_socket),
+            command,
             Some(ready_socket),
             ctx,
         )
@@ -452,6 +465,14 @@ impl TerminalSession {
 
     pub fn is_remote(&self) -> bool {
         self.host.is_some()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn sftp_connection(&self) -> Option<(SshHost, PathBuf)> {
+        if self.state != SessionState::Connected {
+            return None;
+        }
+        Some((self.host.clone()?, self.ready_socket.clone()?))
     }
 
     pub fn host_name(&self) -> Option<&str> {

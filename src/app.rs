@@ -41,6 +41,8 @@ pub struct ShellHopperApp {
     import: Option<(ImportKind, mpsc::Receiver<Vec<SshHost>>)>,
     alias_check: Option<(String, mpsc::Receiver<Result<SshHost, String>>)>,
     sessions: Vec<TerminalSession>,
+    #[cfg(target_os = "macos")]
+    terminal_requests: (mpsc::Sender<(SshHost, String)>, mpsc::Receiver<(SshHost, String)>),
     splits: BTreeMap<u64, PaneLayout>,
     active_session: Option<u64>,
     terminal_focus: Option<u64>,
@@ -78,6 +80,8 @@ pub struct ShellHopperApp {
     show_quit_confirmation: bool,
     #[cfg(target_os = "macos")]
     show_update_confirmation: bool,
+    #[cfg(target_os = "macos")]
+    show_release_notes: bool,
     quit_confirmed: bool,
     #[cfg(target_os = "macos")]
     menu_bar: MenuBar,
@@ -432,6 +436,9 @@ impl ShellHopperApp {
         let mut updater = Updater::new(&cc.egui_ctx);
         #[cfg(target_os = "macos")]
         updater.check(false);
+        #[cfg(target_os = "macos")]
+        let show_release_notes = message.is_none()
+            && crate::release_notes::pending(startup_import == Some(ImportKind::FirstRun));
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             config_writable: message.is_none(),
@@ -439,6 +446,8 @@ impl ShellHopperApp {
             import: None,
             alias_check: None,
             sessions: Vec::new(),
+            #[cfg(target_os = "macos")]
+            terminal_requests: mpsc::channel(),
             splits: BTreeMap::new(),
             active_session: None,
             terminal_focus: None,
@@ -475,6 +484,8 @@ impl ShellHopperApp {
             show_quit_confirmation: false,
             #[cfg(target_os = "macos")]
             show_update_confirmation: false,
+            #[cfg(target_os = "macos")]
+            show_release_notes,
             quit_confirmed: false,
             #[cfg(target_os = "macos")]
             menu_bar,
@@ -626,6 +637,37 @@ impl ShellHopperApp {
                 self.terminal_focus = Some(id);
             }
             Err(error) => self.message = Some(error),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_sftp(&mut self, host: SshHost, socket: Option<PathBuf>) {
+        use std::io::{BufRead, BufReader};
+        let result = std::env::current_exe().and_then(|exe| {
+            let mut helper = Command::new(exe.with_file_name("ShellHopperSFTP"));
+            if let Some(socket) = socket {
+                helper.env("SHELLHOPPER_PANE_SOCKET", socket);
+            }
+            helper.arg(&host.name).args(host.ssh_args(false))
+                .stdout(std::process::Stdio::piped()).spawn()
+        });
+        match result {
+            Ok(mut child) => {
+                let sender = self.terminal_requests.0.clone();
+                let ctx = self.ctx.clone();
+                thread::spawn(move || {
+                    if let Some(pipe) = child.stdout.take() {
+                        for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                            if let Some(path) = line.strip_prefix("terminal:")
+                                && sender.send((host.clone(), path.to_owned())).is_ok() {
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                    let _ = child.wait();
+                });
+            }
+            Err(error) => self.message = Some(format!("Could not open SFTP. {error}")),
         }
     }
 
@@ -892,7 +934,7 @@ impl ShellHopperApp {
     /// True while something other than a terminal expects the keyboard.
     fn dialog_open(&self) -> bool {
         #[cfg(target_os = "macos")]
-        if self.show_update_confirmation {
+        if self.show_update_confirmation || self.show_release_notes {
             return true;
         }
         self.editor.is_some()
@@ -1019,6 +1061,21 @@ impl ShellHopperApp {
             more |= self.sessions[(self.poll_start + offset) % count].poll(&mut budget);
         }
         self.poll_start = self.poll_start.wrapping_add(1);
+        #[cfg(target_os = "macos")]
+        {
+            while let Ok((host, path)) = self.terminal_requests.1.try_recv() {
+                let id = self.take_session_id();
+                match TerminalSession::ssh_in(id, &host, &self.ctx, Some(&path)) {
+                    Ok(session) => {
+                        self.sessions.push(session);
+                        self.active_session = Some(id);
+                        self.terminal_focus = Some(id);
+                        MenuBar::activate_app();
+                    }
+                    Err(error) => self.message = Some(error),
+                }
+            }
+        }
         if more {
             self.ctx.request_repaint();
         }
@@ -1519,20 +1576,7 @@ impl ShellHopperApp {
         }
         #[cfg(target_os = "macos")]
         if let Some(host) = sftp {
-            let result = std::env::current_exe().and_then(|exe| {
-                std::process::Command::new(exe.with_file_name("ShellHopperSFTP"))
-                    .arg(&host.name)
-                    .args(host.ssh_args(false))
-                    .spawn()
-            });
-            match result {
-                Ok(mut child) => {
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                    });
-                }
-                Err(error) => self.message = Some(format!("Could not open SFTP. {error}")),
-            }
+            self.open_sftp(host, None);
         }
         if let Some(host) = connect {
             self.open_host(host, true);
@@ -2322,6 +2366,8 @@ impl ShellHopperApp {
         let shift_held = ctx.input(|input| input.modifiers.shift);
         let terminal_selectable = !sgr_mouse || shift_held;
         let mut activated = false;
+        #[cfg(target_os = "macos")]
+        let mut sftp_here = None;
         let mut connect_host = None;
         let mut reconnect = false;
         let mut split = None;
@@ -2656,6 +2702,14 @@ impl ShellHopperApp {
                             ui.close();
                         }
                         ui.separator();
+                        #[cfg(target_os = "macos")]
+                        if session.is_remote() && ui.add_enabled(
+                            session.state() == SessionState::Connected && !alternate_screen,
+                            egui::Button::new("Open SFTP Here"),
+                        ).on_hover_text("Browse this SSH pane’s working directory.").clicked() {
+                            sftp_here = session.sftp_connection();
+                            ui.close();
+                        }
                         ui.menu_button("Connect to host", |ui| {
                             for group in groups {
                                 ui.menu_button(group, |ui| {
@@ -3101,6 +3155,10 @@ impl ShellHopperApp {
         }
         if activated {
             self.active_session = Some(id);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some((host, socket)) = sftp_here {
+            self.open_sftp(host, Some(socket));
         }
         if let Some(host) = connect_host.and_then(|name| {
             self.config
@@ -4044,6 +4102,19 @@ impl eframe::App for ShellHopperApp {
         if ctx.input(|input| input.viewport().close_requested()) {
             self.save_presentation_geometry();
         }
+        #[cfg(target_os = "macos")]
+        if self.show_release_notes {
+            if crate::release_notes::show(&ctx) {
+                self.show_release_notes = false;
+                if let Err(error) = crate::release_notes::acknowledge() {
+                    self.message = Some(error);
+                }
+                self.terminal_focus = self.active_session;
+            }
+        } else {
+            self.shortcuts(&ctx);
+        }
+        #[cfg(not(target_os = "macos"))]
         self.shortcuts(&ctx);
         self.presentation_window(&ctx);
         self.sidebar(root);

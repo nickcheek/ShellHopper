@@ -52,6 +52,13 @@ Drag files or folders to Finder to download them. Drop them into the window to u
 
 Right-click in the file list to create a folder in the current directory. Right-click a file or folder to rename or delete it. Confirming **Delete** permanently removes the remote item, including any hidden files and subfolders. There’s no Trash or undo.
 
+SFTP remembers the last directory for each connection. If that directory is unavailable, it opens your home directory. Right-click in a connected SSH pane and choose **Open SFTP Here**. ShellHopper looks up the login shell’s directory over the pane’s SSH connection without typing into the terminal. If the server cannot report it, SFTP identifies the fallback folder. From SFTP, right-click a folder or the background and choose **Open Terminal Here** to launch a new SSH tab. These actions assume the shell and SFTP use the same filesystem paths.
+
+- Press **⌘F** to filter the current folder or select a file and press **Space** for Quick Look.
+- Choose **Edit** to open a file in your preferred Mac editor. Pick one the first time or use **Edit With…** to change it for all connections. Saves upload automatically while the SFTP window stays open. If the remote contents change, syncing pauses and Finder reveals the local copy. Working copies remain in a private temporary folder after closing. Editing requires the OpenSSH POSIX rename extension.
+- Choose **Permissions…** to view or change the three octal permission digits on a file or folder.
+- Open **Transfers** to follow queued copies, cancel a job, or retry it. For folders, the progress bar and time estimate track the current file. Cancelling leaves previously copied files in place.
+
 ### Multi-server work without mixed output
 
 Select several hosts in the sidebar and send them one command or a multiline script. ShellHopper opens or reuses one managed tab per host, waits for each SSH connection to be ready, and keeps the output separated by server.
@@ -149,6 +156,8 @@ cargo build --release
 ```
 
 ## Package a release
+
+Each version includes a matching Markdown file in `releases/` with a short heading and paragraph per change. Existing users see these notes on launch until they click **OK**. Fresh installs skip the popup.
 
 The packaging script builds a universal app for Apple silicon and Intel Macs, signs it with hardened runtime, creates a DMG, submits it to Apple for notarization, staples the approval ticket, and verifies the finished download.
 

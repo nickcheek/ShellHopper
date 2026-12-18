@@ -1,5 +1,6 @@
 import AppKit
 import UniformTypeIdentifiers
+import CryptoKit
 
 signal(SIGPIPE, SIG_IGN)
 let app = NSApplication.shared
@@ -31,6 +32,15 @@ struct CopyItem {
 }
 
 final class FileTable: NSTableView {
+    var preview: (() -> Void)?
+    override func keyDown(with event: NSEvent) {
+        if event.charactersIgnoringModifiers == " ", !event.isARepeat {
+            preview?()
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+
     var contextMenu: ((Int) -> NSMenu?)?
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -46,6 +56,12 @@ final class Browser: NSObject, NSWindowDelegate, NSTableViewDelegate, NSTableVie
                           backing: .buffered, defer: false)
     let table = FileTable()
     let location = NSTextField()
+    let search = NSSearchField()
+    let transfers = Transfers()
+    var edits = [String: RemoteEdit]()
+    let preferences = UserDefaults(suiteName: "com.nicholascheek.shellhopper.sftp")!
+    let folderKey = "folder-" + Data(SHA256.hash(data: Data(CommandLine.arguments.dropFirst().joined(separator: "\0").utf8))).base64EncodedString()
+
     let status = NSTextField(labelWithString: "")
     let spinner = NSProgressIndicator()
     let queue = DispatchQueue(label: "ShellHopper.SFTP")
@@ -73,7 +89,7 @@ final class Browser: NSObject, NSWindowDelegate, NSTableViewDelegate, NSTableVie
     func show() {
         window.title = "\(CommandLine.arguments[1]) — SFTP"
         window.delegate = self
-        window.minSize = NSSize(width: 620, height: 320)
+        window.minSize = NSSize(width: 740, height: 320)
         window.isReleasedWhenClosed = false
         location.placeholderString = "Go to folder"
         location.target = self
@@ -83,12 +99,21 @@ final class Browser: NSObject, NSWindowDelegate, NSTableViewDelegate, NSTableVie
         backButton = button("chevron.left", "Back", #selector(back))
         uploadButton = button("arrow.up.circle", "Upload files or folders", #selector(upload))
         downloadButton = button("arrow.down.circle", "Download selected items", #selector(download))
+        search.placeholderString = "Filter files"
+        search.target = self
+        search.action = #selector(filter)
+        search.sendsSearchStringImmediately = true
+        search.widthAnchor.constraint(equalToConstant: 145).isActive = true
+        let queueButton = NSButton(image: NSImage(systemSymbolName: "list.bullet", accessibilityDescription: "Transfers")!,
+                                   target: transfers, action: #selector(Transfers.show))
+        queueButton.bezelStyle = .texturedRounded
+        queueButton.toolTip = "Transfers"
         let bar = NSStackView(views: [
             backButton!, button("arrow.up", "Enclosing folder", #selector(up)),
             button("house", "Home folder", #selector(home)), location,
             button("arrow.clockwise", "Refresh", #selector(refresh)),
             button("eye", "Toggle hidden files", #selector(toggleHidden)),
-            uploadButton!, downloadButton!
+            uploadButton!, downloadButton!, queueButton, search
         ])
         for (title, width) in [("Name", 425), ("Date Modified", 210), ("Size", 120)] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(title))
@@ -106,6 +131,7 @@ final class Browser: NSObject, NSWindowDelegate, NSTableViewDelegate, NSTableVie
         table.dataSource = self
         table.target = self
         table.doubleAction = #selector(openRow)
+        table.preview = { [weak self] in self?.quickLook() }
         table.contextMenu = { [weak self] row in self?.fileMenu(row) }
         table.registerForDraggedTypes([.fileURL])
         table.setDraggingSourceOperationMask(.copy, forLocal: false)
@@ -119,6 +145,7 @@ final class Browser: NSObject, NSWindowDelegate, NSTableViewDelegate, NSTableVie
         status.textColor = .secondaryLabelColor
         status.font = .systemFont(ofSize: 12)
         status.lineBreakMode = .byTruncatingMiddle
+        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let footer = NSStackView(views: [spinner, status])
         let root = window.contentView!
         for view in [bar, scroll, footer] {
@@ -140,11 +167,25 @@ final class Browser: NSObject, NSWindowDelegate, NSTableViewDelegate, NSTableVie
         ])
         window.center()
         window.makeKeyAndOrderFront(nil)
-        home()
+        let socket = ProcessInfo.processInfo.environment["SHELLHOPPER_PANE_SOCKET"]
+        let saved = preferences.string(forKey: folderKey)
+        navigate(saved ?? ".", restoring: true, paneSocket: socket)
     }
 
-    func windowWillClose(_ notification: Notification) { NSApp.terminate(nil) }
+    func windowWillClose(_ notification: Notification) {
+        if directory != "." { preferences.set(directory, forKey: folderKey) }
+        preferences.synchronize()
+        NSApp.terminate(nil)
+    }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if !edits.isEmpty {
+            let warning = NSAlert()
+            warning.messageText = "Stop syncing remote edits?"
+            warning.informativeText = "Save your files and close them in the editor first. After this window closes, further changes won’t upload. Local copies will remain in the temporary folder."
+            warning.addButton(withTitle: "Keep Editing")
+            warning.addButton(withTitle: "Stop Syncing")
+            guard warning.runModal() == .alertSecondButtonReturn else { return false }
+        }
         if pending == 0 { return true }
         let alert = NSAlert()
         alert.messageText = "Stop the current operation?"
@@ -156,14 +197,19 @@ final class Browser: NSObject, NSWindowDelegate, NSTableViewDelegate, NSTableVie
 
     func updateControls() {
         for button in controls { button.isEnabled = pending == 0 }
-        uploadButton.isEnabled = pending == 0 && directory != "."
+        uploadButton.isEnabled = (pending == 0 || transfers.busy) && directory != "."
         location.isEnabled = pending == 0
         backButton.isEnabled = pending == 0 && !previous.isEmpty
-        downloadButton.isEnabled = pending == 0 && table.numberOfSelectedRows > 0
+        downloadButton.isEnabled = (pending == 0 || transfers.busy) && table.numberOfSelectedRows > 0
         if pending == 0 {
             spinner.stopAnimation(nil)
             let selected = table.selectedRowIndexes.map { visible[$0] }
             var stats = [listingStats]
+            if !edits.isEmpty {
+                let active = edits.values.filter { !$0.paused }.count
+                if active > 0 { stats.append("Syncing \(active) edits") }
+                if active < edits.count { stats.append("Sync paused") }
+            }
             if !selected.isEmpty {
                 var summary = "\(selected.count) selected"
                 if selected.allSatisfy({ $0.regular }), let size = fileSize(selected) {
@@ -200,22 +246,17 @@ final class Browser: NSObject, NSWindowDelegate, NSTableViewDelegate, NSTableVie
     }
 
     func perform(_ label: String, completion: ((Error?) -> Void)? = nil,
-                 work: @escaping (Session) throws -> (() -> Void)) {
+                 transfer: Transfer? = nil, work: @escaping (Session) throws -> (() -> Void)) {
         pending += 1
         updateControls()
         spinner.startAnimation(nil)
         status.stringValue = label
         queue.async { [self] in
             do {
+                if transfer?.token.isCancelled == true { throw CocoaError(.userCancelled) }
                 if session == nil {
                     session = try Session(Array(CommandLine.arguments.dropFirst(2)))
                     session?.confirm = Browser.confirmCopy
-                    session?.progress = { [weak self] name, offset in
-                        DispatchQueue.main.async {
-                            let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: offset), countStyle: .file)
-                            self?.status.stringValue = "Copying \(name) — \(size) copied"
-                        }
-                    }
                 }
                 let finish = try work(session!)
                 DispatchQueue.main.async { [self] in
@@ -225,12 +266,13 @@ final class Browser: NSObject, NSWindowDelegate, NSTableViewDelegate, NSTableVie
                     completion?(nil)
                 }
             } catch {
-                session = nil
+                if (error as? CocoaError)?.code != .userCancelled { session = nil }
                 DispatchQueue.main.async { [self] in
                     pending -= 1
                     location.stringValue = directory
                     updateControls()
                     completion?(error)
+                    if transfer != nil { return }
                     let alert = NSAlert()
                     alert.messageText = label
                     alert.informativeText = error.localizedDescription
@@ -240,19 +282,37 @@ final class Browser: NSObject, NSWindowDelegate, NSTableViewDelegate, NSTableVie
         }
     }
 
-    func navigate(_ target: String, returning: Bool = false) {
+    func navigate(_ target: String, returning: Bool = false, restoring: Bool = false, paneSocket: String? = nil) {
         guard pending == 0 else { return }
-        perform("Opening \(target)…") { [self] session in
-            let resolved = try session.resolve(target)
-            let files = try session.list(resolved)
+        let label = paneSocket == nil ? "Opening \(target)…" : "Opening terminal folder…"
+        perform(label) { [self] session in
+            let panePath = paneSocket.flatMap(Session.paneDirectory)
+            let resolved: String
+            let files: [Entry]
+            let fallback: Bool
+            do {
+                let path = try session.resolve(panePath ?? target)
+                files = try session.list(path)
+                resolved = path
+                fallback = paneSocket != nil && panePath == nil
+            } catch where restoring {
+                resolved = try session.resolve(".")
+                files = try session.list(resolved)
+                fallback = paneSocket != nil
+            }
             return { [self] in
                 if returning { _ = previous.popLast() }
                 else if directory != "." && directory != resolved { previous.append(directory) }
+                if directory != resolved { search.stringValue = "" }
                 directory = resolved
+                preferences.set(resolved, forKey: folderKey)
                 location.stringValue = resolved
                 entries = files
                 display()
                 table.enclosingScrollView?.contentView.scroll(to: .zero)
+                if fallback {
+                    showError("The terminal folder was unavailable. SFTP opened \(resolved) instead.")
+                }
             }
         }
     }
@@ -270,7 +330,10 @@ final class Browser: NSObject, NSWindowDelegate, NSTableViewDelegate, NSTableVie
 
     func display() {
         table.deselectAll(nil)
-        visible = entries.filter { hidden || !$0.name.hasPrefix(".") }
+        let query = search.stringValue
+        visible = entries.filter {
+            (hidden || !$0.name.hasPrefix(".")) && (query.isEmpty || $0.name.localizedStandardContains(query))
+        }
         let folders = visible.filter { $0.folder }.count
         let files = visible.filter { $0.regular }
         let others = visible.count - folders - files.count
@@ -283,6 +346,12 @@ final class Browser: NSObject, NSWindowDelegate, NSTableViewDelegate, NSTableVie
         updateControls()
     }
 
+    @objc func filter() { display() }
+    @objc func findFiles() {
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(search)
+        search.selectText(nil)
+    }
     @objc func back() { if let last = previous.last { navigate(last, returning: true) } }
     @objc func up() { navigate(child(directory, "..")) }
     @objc func home() { navigate(".") }
@@ -330,7 +399,21 @@ final class Browser: NSObject, NSWindowDelegate, NSTableViewDelegate, NSTableVie
         guard pending == 0, directory != "." else { return nil }
         let menu = NSMenu()
         menu.addItem(withTitle: "New Folder…", action: #selector(editName(_:)), keyEquivalent: "").target = self
+        let terminal = menu.addItem(withTitle: "Open Terminal Here", action: #selector(openTerminal(_:)), keyEquivalent: "")
+        terminal.target = self
+        terminal.representedObject = directory
         if visible.indices.contains(row) {
+            let entry = visible[row]
+            if entry.folder { terminal.representedObject = child(directory, entry.name) }
+            if entry.regular {
+                menu.addItem(.separator())
+                menu.addItem(withTitle: "Quick Look", action: #selector(quickLook), keyEquivalent: "").target = self
+                menu.addItem(withTitle: "Edit", action: #selector(editRemote), keyEquivalent: "").target = self
+                menu.addItem(withTitle: "Edit With…", action: #selector(editRemoteWith), keyEquivalent: "").target = self
+            }
+            if entry.folder || entry.regular {
+                menu.addItem(withTitle: "Permissions…", action: #selector(permissions), keyEquivalent: "").target = self
+            }
             table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             menu.addItem(.separator())
             let rename = menu.addItem(withTitle: "Rename…", action: #selector(editName(_:)), keyEquivalent: "")
@@ -343,6 +426,47 @@ final class Browser: NSObject, NSWindowDelegate, NSTableViewDelegate, NSTableVie
             table.deselectAll(nil)
         }
         return menu
+    }
+
+    @objc private func openTerminal(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String,
+              path.hasPrefix("/"), path.rangeOfCharacter(from: .controlCharacters) == nil else {
+            showError("This folder name cannot be sent to a terminal.")
+            return
+        }
+        do {
+            try FileHandle.standardOutput.write(contentsOf: Data("terminal:\(path)\n".utf8))
+        } catch { showError("Reopen SFTP from ShellHopper to open a new tab.") }
+    }
+
+    func showError(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.beginSheetModal(for: window)
+    }
+
+    @objc private func permissions() {
+        guard pending == 0, table.selectedRow >= 0 else { return }
+        let copy = item(table.selectedRow)
+        let alert = NSAlert()
+        alert.messageText = "Permissions for “\(copy.entry.name)”"
+        alert.informativeText = "Enter three octal digits for owner, group and others. Read = 4, write = 2, execute = 1."
+        let mode = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        mode.stringValue = String(format: "%03o", copy.entry.mode & 0o777)
+        alert.accessoryView = mode
+        alert.window.initialFirstResponder = mode
+        alert.addButton(withTitle: "Apply")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard mode.stringValue.utf8.count == 3, mode.stringValue.utf8.allSatisfy({ (48...55).contains($0) }),
+              let bits = UInt32(mode.stringValue, radix: 8) else {
+            showError("Use three digits from 0 to 7, such as 644 or 755.")
+            return
+        }
+        perform("Changing permissions…") { [self] session in
+            try session.changeMode(copy, bits)
+            return { [self] in refresh() }
+        }
     }
 
     @objc private func editName(_ sender: NSMenuItem) {
@@ -400,18 +524,15 @@ final class Browser: NSObject, NSWindowDelegate, NSTableViewDelegate, NSTableVie
 
     func uploadURLs(_ urls: [URL]) {
         let destination = directory
-        perform("Uploading \(urls.count) items to \(destination)…") { [self] session in
-            for url in urls {
-                do { try session.upload(url, to: child(destination, url.lastPathComponent)) }
-                catch { throw Failure("\(url.lastPathComponent) — \(error.localizedDescription)\nRefresh to check for partial copies.") }
-            }
-            return { [self] in refresh() }
+        for url in urls {
+            let target = child(destination, url.lastPathComponent)
+            enqueue("Upload · \(target)") { try $0.upload(url, to: target) }
         }
     }
 
     func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo,
                    proposedRow row: Int, proposedDropOperation operation: NSTableView.DropOperation) -> NSDragOperation {
-        guard pending == 0, directory != ".", info.draggingSourceOperationMask.contains(.copy) else { return [] }
+        guard pending == 0 || transfers.busy, directory != ".", info.draggingSourceOperationMask.contains(.copy) else { return [] }
         table.setDropRow(-1, dropOperation: .on)
         return .copy
     }
@@ -436,16 +557,14 @@ final class Browser: NSObject, NSWindowDelegate, NSTableViewDelegate, NSTableVie
         panel.canChooseDirectories = true
         panel.prompt = "Download Here"
         guard panel.runModal() == .OK, let folder = panel.url else { return }
-        perform("Downloading \(items.count) items…") { session in
-            for copy in items {
-                try session.download(copy.entry, from: copy.remote, to: folder.appendingPathComponent(copy.entry.name))
-            }
-            return {}
+        for copy in items {
+            let target = folder.appendingPathComponent(copy.entry.name)
+            enqueue("Download · \(copy.remote)") { try $0.download(copy.entry, from: copy.remote, to: target) }
         }
     }
 
     func tableView(_ tableView: NSTableView, pasteboardWriterForRow row: Int) -> NSPasteboardWriting? {
-        guard pending == 0 else { return nil }
+        guard pending == 0 || transfers.busy else { return nil }
         let copy = item(row)
         let type = UTType(filenameExtension: (copy.entry.name as NSString).pathExtension) ?? .data
         let provider = NSFilePromiseProvider(fileType: copy.entry.folder ? UTType.folder.identifier : type.identifier,
@@ -463,9 +582,8 @@ final class Browser: NSObject, NSWindowDelegate, NSTableViewDelegate, NSTableVie
     func filePromiseProvider(_ provider: NSFilePromiseProvider, writePromiseTo url: URL,
                              completionHandler: @escaping (Error?) -> Void) {
         let copy = provider.userInfo as! CopyItem
-        perform("Downloading \(copy.entry.name)…", completion: completionHandler) { session in
+        enqueue("Download · \(copy.remote)", completion: completionHandler) { session in
             try session.download(copy.entry, from: copy.remote, to: url)
-            return {}
         }
     }
 }
@@ -483,5 +601,6 @@ edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), k
 app.mainMenu = menu
 
 let browser = Browser()
+edit.addItem(withTitle: "Find", action: #selector(Browser.findFiles), keyEquivalent: "f").target = browser
 browser.show()
 app.run()

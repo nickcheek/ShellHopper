@@ -3,6 +3,8 @@ mod config;
 mod presentation_mask;
 #[cfg(target_os = "macos")]
 mod menu_bar;
+#[cfg(target_os = "macos")]
+mod release_notes;
 mod terminal;
 mod theme;
 #[cfg(target_os = "macos")]

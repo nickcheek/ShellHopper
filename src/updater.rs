@@ -504,7 +504,7 @@ fn json_string_field(json: &str, field: &str) -> Option<String> {
     (value.as_bytes().get(end) == Some(&b'"')).then(|| value[..end].to_owned())
 }
 
-fn is_newer_version(candidate: &str, current: &str) -> Result<bool, String> {
+pub(crate) fn is_newer_version(candidate: &str, current: &str) -> Result<bool, String> {
     fn parse(version: &str) -> Option<(u64, u64, u64)> {
         let mut parts = version.split('.');
         let parsed = (

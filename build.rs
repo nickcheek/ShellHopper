@@ -13,8 +13,19 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let helper = out.ancestors().nth(3).unwrap().join("ShellHopperSFTP");
     let status = Command::new("xcrun")
-        .args(["swiftc", "-target", &format!("{arch}-apple-macosx13.0"), "-O"])
-        .args(["src/sftp/main.swift", "src/sftp/Session.swift", "-o"])
+        .args([
+            "swiftc",
+            "-target",
+            &format!("{arch}-apple-macosx13.0"),
+            "-O",
+        ])
+        .args([
+            "src/sftp/main.swift",
+            "src/sftp/Session.swift",
+            "src/sftp/Transfers.swift",
+            "src/sftp/Editing.swift",
+            "-o",
+        ])
         .arg(helper)
         .status()
         .expect("Install the Xcode command line tools to build the SFTP window");

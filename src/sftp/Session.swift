@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 struct Failure: LocalizedError {
     let message: String
@@ -75,13 +76,22 @@ final class Session {
     private var id: UInt32 = 0
     var confirm: (_ destination: String, _ conflict: CopyConflict) -> Bool = { _, _ in false }
     private var atomicRename = false
-    var progress: ((String, UInt64) -> Void)?
+    var progress: ((String, UInt64, UInt64?, TimeInterval) -> Void)?
+    var cancellation: Progress?
     private var lastUpdate = Date.distantPast
 
-    private func report(_ name: String, _ offset: UInt64) {
-        guard Date().timeIntervalSince(lastUpdate) >= 0.25 else { return }
+    func checkCancellation() throws {
+        if cancellation?.isCancelled == true { throw CocoaError(.userCancelled) }
+    }
+
+    private func skipped() {
+        cancellation?.setUserInfoObject(true, forKey: .init("skipped"))
+    }
+
+    private func report(_ name: String, _ offset: UInt64, _ total: UInt64?, _ start: Date) {
+        guard Date().timeIntervalSince(lastUpdate) >= 0.25 || offset == total else { return }
         lastUpdate = Date()
-        progress?(name, offset)
+        progress?(name, offset, total, Date().timeIntervalSince(start))
     }
     private var diagnostic = Data()
     private let lock = NSLock()
@@ -182,6 +192,47 @@ final class Session {
         return value
     }
 
+    // Each pane owns a separate SSH master. Run a no-PTY sibling on that
+    // connection and look up only its one interactive sibling's directory.
+    // A fresh SSH session would report its own home, so forbid fallback login.
+    static func paneDirectory(_ socket: String) -> String? {
+        let script = #"""
+        set -f
+        shell=
+        for pid in $(pgrep -P "$PPID"); do
+            [ "$pid" != "$$" ] || continue
+            tty=$(ps -p "$pid" -o tty= | tr -d ' ') || continue
+            case "$tty" in ''|'?'|'??'|'-') continue ;; esac
+            [ -z "$shell" ] || exit 1
+            shell=$pid
+        done
+        [ -n "$shell" ] || exit 1
+        if [ -d /proc ]; then
+            readlink "/proc/$shell/cwd" || exit 1
+        else
+            /usr/sbin/lsof -a -p "$shell" -d cwd -Fn | sed -n 's/^n//p'
+        fi
+        """#
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        process.arguments = ["-F", "/dev/null", "-S", socket, "-T", "-n",
+                             "-oBatchMode=yes", "-oProxyCommand=false", "--", "shellhopper",
+                             "exec /bin/sh -c '" + script.replacingOccurrences(of: "'", with: "'\\''") + "'"]
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return nil }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
+            if process.isRunning { process.terminate() }
+        }
+        let bytes = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0, bytes.last == 10,
+              let path = String(data: bytes.dropLast(), encoding: .utf8),
+              path.hasPrefix("/"), path.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        return path
+    }
+
     func resolve(_ directory: String) throws -> String {
         var reply = try request(16, path(directory), expect: 104)
         guard try reply.uint() == 1 else { throw Failure("Cannot resolve folder.") }
@@ -193,6 +244,7 @@ final class Session {
             var entries = [Entry]()
             while true {
                 do {
+                    try checkCancellation()
                     var reply = try request(12, handle, expect: 104)
                     let count = try reply.uint()
                     if count == 0 { break }
@@ -218,6 +270,14 @@ final class Session {
             var attrs = try request(7, path(destination), expect: 105) // LSTAT
             return try attrs.entry(destination)
         } catch End.missing { return nil }
+    }
+
+    func changeMode(_ copy: CopyItem, _ bits: UInt32) throws {
+        guard let current = try remoteEntry(copy.remote), current.regular || current.folder,
+              current.mode == copy.entry.mode, bits <= 0o777 else {
+            throw Failure("Item changed. Refresh before changing permissions.")
+        }
+        _ = try request(9, path(copy.remote) + word(4) + word((current.mode & 0o7000) | bits))
     }
 
     private func unusedPath(in directory: String, name: String) throws -> String {
@@ -272,11 +332,12 @@ final class Session {
     }
 
     func download(_ entry: Entry, from remote: String, to local: URL, merging: Bool = false) throws {
+        try checkCancellation()
         let existing = try localEntry(local)
         if entry.folder {
             if let existing {
                 guard existing.st_mode & S_IFMT == S_IFDIR else { throw conflict(local.path) }
-                guard merging || confirm(local.path, .folder) else { return }
+                guard merging || confirm(local.path, .folder) else { skipped(); return }
             } else if mkdir(local.path, 0o700) != 0 {
                 throw Failure("Cannot create \(local.lastPathComponent). \(String(cString: strerror(errno)))")
             }
@@ -292,7 +353,7 @@ final class Session {
             return
         }
         guard existing.st_mode & S_IFMT == S_IFREG else { throw conflict(local.path) }
-        guard confirm(local.path, .file) else { return }
+        guard confirm(local.path, .file) else { skipped(); return }
         let temp = local.deletingLastPathComponent().appendingPathComponent(".shellhopper-\(UUID().uuidString)")
         try readFile(entry, from: remote, to: temp)
         defer { unlink(temp.path) }
@@ -313,15 +374,17 @@ final class Session {
             guard fd >= 0 else { throw Failure("Cannot create \(local.lastPathComponent). \(String(cString: strerror(errno)))") }
             let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             do {
+                let start = Date()
                 var offset: UInt64 = 0
                 while true {
+                    try checkCancellation()
                     do {
                         var reply = try request(5, handle + number(offset) + word(32768), expect: 103)
                         let bytes = try reply.bytes()
                         guard !bytes.isEmpty else { throw Failure("Empty SFTP read.") }
                         try file.write(contentsOf: bytes)
                         offset += UInt64(bytes.count)
-                        report(entry.name, offset)
+                        report(entry.name, offset, entry.size, start)
                     } catch End.eof { break }
                 }
                 if let size = entry.size, size != offset { throw Failure("File size changed. Refresh and retry.") }
@@ -333,14 +396,45 @@ final class Session {
         }
     }
 
-    func upload(_ local: URL, to remote: String, merging: Bool = false) throws {
+    func ensureEditable(_ remote: String) throws {
+        guard atomicRename, try remoteEntry(remote)?.regular == true else {
+            throw Failure("Remote editing needs a regular file and support for safe file replacement.")
+        }
+    }
+
+    private func digest(_ remote: String) throws -> SHA256.Digest {
+        try withHandle(3, path(remote) + word(1) + word(0)) { handle in
+            var hash = SHA256()
+            var offset: UInt64 = 0
+            while true {
+                do {
+                    var reply = try request(5, handle + number(offset) + word(32768), expect: 103)
+                    let bytes = try reply.bytes()
+                    guard !bytes.isEmpty else { throw Failure("Empty SFTP read.") }
+                    hash.update(data: bytes)
+                    offset += UInt64(bytes.count)
+                } catch End.eof { return hash.finalize() }
+            }
+        }
+    }
+
+    func upload(_ local: URL, to remote: String, merging: Bool = false, editing: SHA256.Digest? = nil) throws {
+        try checkCancellation()
         let info = try local.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey])
         if info.isSymbolicLink == true { throw Failure("Cannot upload symbolic links.") }
         let existing = try remoteEntry(remote)
+        if let editing {
+            guard let existing, existing.regular, info.isRegularFile == true, atomicRename else {
+                throw Failure("The original file is unavailable or this server cannot safely replace it.")
+            }
+            guard try digest(remote) == editing else {
+                throw Failure("The server file changed. Your local changes were kept separately.")
+            }
+        }
         if info.isDirectory == true {
             if let existing {
                 guard existing.folder else { throw conflict(remote) }
-                guard merging || confirm(remote, .folder) else { return }
+                guard merging || confirm(remote, .folder) else { skipped(); return }
             } else {
                 _ = try request(14, path(remote) + word(0))
             }
@@ -353,40 +447,52 @@ final class Session {
         if let existing {
             guard existing.regular else { throw conflict(remote) }
             guard atomicRename else {
+                skipped()
                 _ = confirm(remote, .unsupportedReplacement)
                 return
             }
-            guard confirm(remote, .file) else { return }
+            guard editing != nil || confirm(remote, .file) else { skipped(); return }
         }
         let file = try FileHandle(forReadingFrom: local)
         defer { try? file.close() }
         // Stage replacements in the same directory so an interrupted copy leaves the original intact.
-        let target = existing == nil ? remote : child((remote as NSString).deletingLastPathComponent,
-                                                     ".shellhopper-\(UUID().uuidString)")
+        let target = child((remote as NSString).deletingLastPathComponent,
+                           ".shellhopper-\(UUID().uuidString)")
         var created = false
         defer {
-            if created && existing != nil { _ = try? request(13, path(target)) }
+            if created { _ = try? request(13, path(target)) }
         }
         // WRITE | CREAT | EXCL, including for temporary files.
         let attrs = existing == nil ? word(0) : word(4) + word(0o600)
         try withHandle(3, path(target) + word(0x2a) + attrs) { handle in
             created = true
+            let start = Date()
+            let total = try local.resourceValues(forKeys: [.fileSizeKey]).fileSize.map(UInt64.init)
             var offset: UInt64 = 0
             while let bytes = try file.read(upToCount: 32768), !bytes.isEmpty {
+                try checkCancellation()
                 _ = try request(6, handle + number(offset) + field(bytes))
                 offset += UInt64(bytes.count)
-                report(local.lastPathComponent, offset)
+                report(local.lastPathComponent, offset, total, start)
             }
+            try checkCancellation()
             if let existing {
                 _ = try request(10, handle + word(4) + word(existing.mode & 0o777))
             }
         }
         if let existing {
+            if let editing, try digest(remote) != editing {
+                throw Failure("Remote file changed while saving. The server copy was left alone.")
+            }
+            try checkCancellation()
             guard try remoteEntry(remote) == existing else {
                 throw Failure("The destination changed during the upload. Retry \(remote).")
             }
             _ = try request(200, path("posix-rename@openssh.com") + path(target) + path(remote))
-            created = false
+        } else {
+            try checkCancellation()
+            _ = try request(18, path(target) + path(remote))
         }
+        created = false
     }
 }

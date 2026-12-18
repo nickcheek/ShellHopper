@@ -594,7 +594,7 @@ fn connection_label(host: &SshHost) -> String {
     format!("{}:{}", host.target(), host.port)
 }
 
-fn config_path() -> Result<PathBuf, String> {
+pub(crate) fn config_path() -> Result<PathBuf, String> {
     let home = env::var_os("HOME").ok_or("HOME is not set")?;
     Ok(PathBuf::from(home)
         .join("Library")
